@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: btc15-predictor
+    runtime: docker
+    plan: free
+    region: oregon
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    autoDeployTrigger: commit
