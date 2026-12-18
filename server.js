@@ -8,6 +8,8 @@ const PORT=+process.env.PORT||8080,MOCK=process.env.MOCK==='1';
 const CB='https://api.exchange.coinbase.com/products/BTC-USD',KR='https://api.kraken.com/0/public';
 const KALSHI=['https://external-api.kalshi.com/trade-api/v2','https://api.elections.kalshi.com/trade-api/v2'];
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+process.on('uncaughtException',e=>{try{err('process','uncaught: '+(e&&e.stack||e))}catch(_){console.error(e)}});
+process.on('unhandledRejection',e=>{try{err('process','unhandled rejection: '+(e&&e.message||e))}catch(_){console.error(e)}});
 
 const st={started:Date.now(),price:null,src:null,at:0,lat:0,errors:[],
   up:{coinbase_ws:{status:'idle',last:0,p:null,n:0},kraken_ws:{status:'idle',last:0,p:null,n:0},rest:{status:'standby',last:0,p:null,n:0}},
@@ -25,17 +27,19 @@ function active(){return fresh(st.up.coinbase_ws)?'coinbase_ws':fresh(st.up.krak
 const LABEL={coinbase_ws:'Coinbase WebSocket',kraken_ws:'Kraken WebSocket'};
 function tick(key,p,v,lat,label){const s=st.up[key];s.last=Date.now();s.p=p;s.n=0;if(active()!==key)return;
   st.price=p;st.src=label||LABEL[key];st.at=Date.now();st.lat=lat||0;
-  const msg=`data: ${JSON.stringify({p,v:v||0,src:st.src,t:st.at,lat:st.lat})}\n\n`;for(const c of clients)c.write(msg)}
-function ws(key,url,sub,parse){const s=st.up[key];
+  const now=Date.now();st.pv=(st.pv||0)+(v||0);if(now-(st.lastSend||0)<250)return;st.lastSend=now;
+  const msg=`data: ${JSON.stringify({p,v:st.pv,src:st.src,t:st.at,lat:st.lat})}\n\n`;st.pv=0;
+  for(const c of [...clients]){if(c.destroyed||c.writableEnded||c.writableLength>256*1024){clients.delete(c);try{c.end()}catch(_){}continue}try{c.write(msg)}catch(_){clients.delete(c)}}}
+function ws(key,url,sub,parse){const s=st.up[key];let to=null,wd=null,retried=false;
   if(typeof WebSocket==='undefined'){s.status='unavailable: this Node version has no WebSocket (use Node 22+); REST polling covers it';return}
   let sock;try{sock=new WebSocket(url)}catch(e){err(key,'open failed: '+e.message);return retry()}
-  s.status='connecting';let got=false;const to=setTimeout(()=>{if(!got){err(key,'no data within 15s');try{sock.close()}catch(_){}}},15000);
+  s.status='connecting';let got=false;to=setTimeout(()=>{if(!got){err(key,'no data within 15s');try{sock.close()}catch(_){}}},15000);
   sock.onopen=()=>{s.status='open';sock.send(JSON.stringify(sub))};
-  sock.onmessage=e=>{let m;try{m=JSON.parse(e.data)}catch(_){return}const r=parse(m);if(!r)return;got=true;s.status='live';if(r.p)tick(key,r.p,r.v,r.lat);else s.last=Math.max(s.last,0)};
+  sock.onmessage=e=>{try{let m;try{m=JSON.parse(e.data)}catch(_){return}const r=parse(m);if(!r)return;got=true;s.status='live';if(r.p)tick(key,r.p,r.v,r.lat)}catch(x){err(key,'message handler: '+x.message)}};
   sock.onerror=()=>err(key,'socket error');
   sock.onclose=()=>{clearTimeout(to);clearInterval(wd);retry()};
-  const wd=setInterval(()=>{if(got&&Date.now()-s.last>30000){err(key,'no price for 30s, reconnecting');try{sock.close()}catch(_){}}},10000);
-  function retry(){const d=Math.min(60000,1000*2**s.n)+Math.random()*500;s.n=Math.min(s.n+1,6);s.status=`reconnecting in ${Math.round(d/1000)}s`;setTimeout(()=>ws(key,url,sub,parse),d)}
+  wd=setInterval(()=>{if(got&&Date.now()-s.last>30000){err(key,'no price for 30s, reconnecting');try{sock.close()}catch(_){}}},10000);
+  function retry(){if(retried)return;retried=true;clearTimeout(to);clearInterval(wd);const d=Math.min(60000,1000*2**s.n)+Math.random()*500;s.n=Math.min(s.n+1,6);s.status=`reconnecting in ${Math.round(d/1000)}s`;setTimeout(()=>ws(key,url,sub,parse),d)}
 }
 function startLive(){
   ws('coinbase_ws','wss://ws-feed.exchange.coinbase.com',{type:'subscribe',product_ids:['BTC-USD'],channels:['ticker','heartbeat']},
@@ -78,22 +82,22 @@ function startMock(){let p=48000;const rn=()=>Math.sqrt(-2*Math.log(Math.random(
 
 /* ---------- http ---------- */
 const INDEX=path.join(__dirname,'index.html');
-function send(res,code,obj,type='application/json'){res.writeHead(code,{'Content-Type':type,'Access-Control-Allow-Origin':'*','Cache-Control':'no-store'});res.end(type==='application/json'?JSON.stringify(obj):obj)}
+function send(res,code,obj,type='application/json'){if(res.headersSent||res.destroyed)return;res.writeHead(code,{'Content-Type':type,'Access-Control-Allow-Origin':'*','Cache-Control':'no-store'});res.end(type==='application/json'?JSON.stringify(obj):obj)}
 http.createServer(async(req,res)=>{const u=new URL(req.url,'http://x');
   try{
     if(req.method==='OPTIONS'){res.writeHead(204,{'Access-Control-Allow-Origin':'*','Access-Control-Allow-Headers':'*'});return res.end()}
     if(u.pathname==='/'||u.pathname==='/index.html'){return send(res,200,fs.readFileSync(INDEX),'text/html; charset=utf-8')}
-    if(u.pathname==='/api/health')return send(res,200,{ok:true,version:'2.1',mock:MOCK,node:process.version,ws:typeof WebSocket!=='undefined'});
+    if(u.pathname==='/api/health')return send(res,200,{ok:true,version:'2.2',mock:MOCK,node:process.version,ws:typeof WebSocket!=='undefined'});
     if(u.pathname==='/api/price')return send(res,200,{p:st.price,src:st.src,t:st.at,lat:st.lat,age:st.at?Date.now()-st.at:null});
     if(u.pathname==='/api/stream'){res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-cache','Connection':'keep-alive','Access-Control-Allow-Origin':'*','X-Accel-Buffering':'no'});
       res.write('retry: 3000\n\n');if(st.price&&Date.now()-st.at<10000)res.write(`data: ${JSON.stringify({p:st.price,v:0,src:st.src,t:st.at,lat:st.lat})}\n\n`);
-      clients.add(res);const hb=setInterval(()=>res.write(': hb\n\n'),15000);req.on('close',()=>{clearInterval(hb);clients.delete(res)});return}
+      res.on('error',()=>{});clients.add(res);const hb=setInterval(()=>{try{if(res.destroyed||res.writableLength>256*1024){clearInterval(hb);clients.delete(res);res.destroy();return}res.write(': hb\n\n')}catch(_){clearInterval(hb);clients.delete(res)}},15000);const bye=()=>{clearInterval(hb);clients.delete(res)};req.on('close',bye);res.on('close',bye);return}
     if(u.pathname==='/api/history'){const gran=+u.searchParams.get('gran');if(!DAYS[gran])return send(res,400,{error:'gran must be 60 or 300'});
       const H=st.hist[gran];if(!MOCK&&(Date.now()-H.at>60000||!H.c.length)){try{await fillHistory(gran)}catch(e){if(!H.c.length)return send(res,502,{error:H.err||e.message})}}
       const since=+u.searchParams.get('since')||0;return send(res,200,{src:H.src,at:H.at,candles:H.c.filter(r=>r[0]>=since)})}
     if(u.pathname==='/api/kalshi'){try{return send(res,200,await kalshi())}catch(e){return send(res,502,{error:'Kalshi unreachable from server: '+e.message})}}
     if(u.pathname==='/api/diag'){const H=g=>({bars:st.hist[g].c.length,src:st.hist[g].src,at:st.hist[g].at,err:st.hist[g].err});
-      return send(res,200,{version:'2.1',mock:MOCK,uptime:Date.now()-st.started,active:active(),price:st.price,src:st.src,age:st.at?Date.now()-st.at:null,lat:st.lat,up:st.up,history:{m1:H(60),m5:H(300)},kalshi:{host:st.kalshi.host,at:st.kalshi.at,err:st.kalshi.err},errors:st.errors.slice(0,15),clients:clients.size})}
+      return send(res,200,{version:'2.2',mock:MOCK,uptime:Date.now()-st.started,active:active(),price:st.price,src:st.src,age:st.at?Date.now()-st.at:null,lat:st.lat,up:st.up,history:{m1:H(60),m5:H(300)},kalshi:{host:st.kalshi.host,at:st.kalshi.at,err:st.kalshi.err},errors:st.errors.slice(0,15),clients:clients.size})}
     send(res,404,{error:'not found'});
   }catch(e){err('http',e.message);send(res,500,{error:e.message})}
 }).listen(PORT,()=>{console.log(`BTC 15-min predictor on http://localhost:${PORT}${MOCK?'  (MOCK DATA)':''}`);
